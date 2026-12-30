@@ -157,6 +157,26 @@ class SocketTransport {
     return socket.send(message);
   }
 
+  /// Connects again now, without waiting for the recovery timer.
+  ///
+  /// After a lost socket the next attempt waits between 2 and 30 seconds.
+  /// An application that knows the network is back (for example from a
+  /// connectivity event) calls this so a call in progress does not wait for
+  /// that pause. Does nothing when the transport is connected, connecting,
+  /// or was closed by the application.
+  void reconnectNow() {
+    if (_close_requested || isConnected() || isConnecting()) {
+      return;
+    }
+    logger.d('Transport reconnectNow()');
+    if (_recovery_timer != null) {
+      clearTimeout(_recovery_timer);
+      _recovery_timer = null;
+    }
+    _getSocket();
+    connect();
+  }
+
   bool isConnected() {
     return status == TransportStatus.connected;
   }

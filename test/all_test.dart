@@ -1,3 +1,4 @@
+import 'test_call_repair.dart' as CallRepair;
 import 'test_classes.dart' as Classes;
 import 'test_config.dart' as Config;
 import 'test_digest_authentication.dart' as DigestAuthentication;
@@ -23,6 +24,9 @@ void main() {
     func();
   }
   for (Function func in WebsocketPing.testFunctions) {
+    func();
+  }
+  for (Function func in CallRepair.testFunctions) {
     func();
   }
   //for (Function _func in Websocket.testFunctions) {

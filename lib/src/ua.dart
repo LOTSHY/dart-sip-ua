@@ -258,6 +258,12 @@ class UA extends EventManager {
   }
 
   /**
+   * Connect the transport again now, without waiting for its recovery
+   * timer. See SocketTransport.reconnectNow.
+   */
+  void reconnectNow() => _socketTransport?.reconnectNow();
+
+  /**
    * Connection state.
    */
   bool isConnected() {

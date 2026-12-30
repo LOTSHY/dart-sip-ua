@@ -183,3 +183,11 @@ String calculateMD5(String string) {
 List<dynamic> cloneArray(List<dynamic>? array) {
   return (array != null) ? array.sublist(0) : <dynamic>[];
 }
+
+/// The number of ICE candidate lines in [sdp].
+int countIceCandidates(String? sdp) {
+  if (sdp == null) {
+    return 0;
+  }
+  return RegExp(r'^a=candidate:', multiLine: true).allMatches(sdp).length;
+}
