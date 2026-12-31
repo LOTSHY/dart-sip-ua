@@ -161,6 +161,7 @@ class RTCSession extends EventManager implements Owner {
   // answer() sent the answer that prepareAnswer() had made.
   bool _answeredFromPrepared = false;
   String _preparedAnswerNote = 'notPrepared';
+  int _preparedAnswerTimes = 0;
   bool _answerWaitedForPrepared = false;
   String? _preparedIceStateAtAnswer;
   Duration? _preparedIceFailedAfter;
@@ -275,6 +276,11 @@ class RTCSession extends EventManager implements Owner {
   /// True when [answer] came while [prepareAnswer] was still under way, and
   /// waited for it.
   bool get answerWaitedForPrepared => _answerWaitedForPrepared;
+
+  /// How many times [prepareAnswer] began to make an answer for this
+  /// session: more than one when an answer was made again while the call
+  /// rang.
+  int get preparedAnswerTimes => _preparedAnswerTimes;
 
   /// The ICE state of the prepared peer connection when [answer] looked at
   /// it ('new', 'checking', 'connected', 'failed', ...); null when there was
@@ -598,6 +604,13 @@ class RTCSession extends EventManager implements Owner {
   /// remote audio is played without the stream. Not for a browser, which
   /// plays the remote audio from that stream.
   ///
+  /// Called again while the call still rings, it makes the answer anew: the
+  /// one before is released, with its peer connection, and a new one is made
+  /// on a new peer connection. For a call that rings longer than the
+  /// connectivity checks of the first one last. An [answer] that comes
+  /// meanwhile waits for the new one. While a preparation is under way a
+  /// further call does nothing and returns false.
+  ///
   /// Returns true when the answer is ready. Returns false when nothing was
   /// prepared or the preparation failed; [answer] then works as it does
   /// without this call. A session that ends meanwhile releases what was
@@ -605,11 +618,12 @@ class RTCSession extends EventManager implements Owner {
   Future<bool> prepareAnswer(Map<String, dynamic> options,
       {bool withoutRemoteStream = false}) async {
     logger.d('prepareAnswer()');
+    _PreparedAnswer? before = _preparedAnswer;
     if (_direction != Direction.incoming ||
         _state != RtcSessionState.waitingForAnswer ||
         _late_sdp ||
-        _preparedAnswer != null ||
-        _connection != null ||
+        (before != null && !before.done.isCompleted) ||
+        (before == null && _connection != null) ||
         options['mediaStream'] != null) {
       return false;
     }
@@ -624,8 +638,12 @@ class RTCSession extends EventManager implements Owner {
       return false;
     }
 
+    // The one before goes; the new one is in its place from this moment, so
+    // an answer() that comes now waits for it.
+    _forgetPreparedAnswer();
     _PreparedAnswer prepared = _PreparedAnswer();
     _preparedAnswer = prepared;
+    _preparedAnswerTimes++;
     // The addresses in the answer belong to the network of now.
     prepared.onDisconnected = (EventSocketDisconnected event) {
       prepared.stale = true;
@@ -634,7 +652,11 @@ class RTCSession extends EventManager implements Owner {
 
     bool ready = false;
     try {
-      ready = await _makePreparedAnswer(
+      if (before != null) {
+        await _releaseConnection();
+      }
+      ready = !_sessionIsOver() &&
+          await _makePreparedAnswer(
           prepared,
           pcConfig,
           options['rtcConstraints'] ?? <String, dynamic>{},

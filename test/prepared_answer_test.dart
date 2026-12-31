@@ -182,6 +182,9 @@ class _Connection extends RTCPeerConnection {
   /// When set, createAnswer waits for it.
   static Completer<void>? holdAnswer;
 
+  /// Setting the offer fails.
+  static bool failAnswer = false;
+
   @override
   RTCIceConnectionState? iceConnectionState =
       RTCIceConnectionState.RTCIceConnectionStateNew;
@@ -197,6 +200,9 @@ class _Connection extends RTCPeerConnection {
   @override
   Future<void> setRemoteDescription(RTCSessionDescription description) async {
     _asked.add('setRemoteDescription#$number');
+    if (failAnswer) {
+      throw StateError('the offer cannot be set');
+    }
     offer = description.sdp;
   }
 
@@ -276,6 +282,7 @@ class _Ringing {
   Future<void> start() async {
     _asked.clear();
     _Connection.holdAnswer = null;
+    _Connection.failAnswer = false;
     sessionPeerConnection = (Map<String, dynamic> configuration,
         [Map<String, dynamic>? constraints]) async {
       _Connection connection = _Connection(connections.length + 1);
@@ -679,6 +686,121 @@ void main() {
     expect(call.connections.single.offer, isNot(contains('a=msid')));
   });
 
+  test('prepareAnswer again while the call rings: the answer before is '
+      'released, and the new one is the one sent', () async {
+    _Ringing call = _Ringing();
+    await call.start();
+    expect(await call.session.prepareAnswer(call.options), isTrue);
+    _Connection first = call.connections.single;
+    expect(call.session.preparedAnswerTimes, 1);
+
+    expect(await call.session.prepareAnswer(call.options), isTrue);
+    await _turn();
+    expect(call.session.preparedAnswerTimes, 2);
+    expect(call.connections, hasLength(2));
+    expect(first.closed, isTrue);
+    expect(first.disposed, isTrue);
+    expect(first.onIceConnectionState, isNull);
+    // Still only ringing: nothing sent, no microphone.
+    expect(call.socket.statuses, isNot(contains(200)));
+    expect(_asked, isNot(contains('getUserMedia')));
+    expect(call.events, isEmpty);
+    expect(call.session.isInProgress(), isTrue);
+
+    call.session.answer(call.options);
+    await _turn();
+    expect(call.socket.response(200), contains('s=answer-of-connection-2'));
+    expect(call.session.answeredFromPrepared, isTrue);
+    expect(call.session.answerWaitedForPrepared, isFalse);
+    expect(call.connections, hasLength(2));
+    expect(_asked.last, 'replaceTrack#2');
+  });
+
+  test('the answer is made again after its checks failed: it is sent',
+      () async {
+    _Ringing call = _Ringing();
+    await call.start();
+    await call.session.prepareAnswer(call.options);
+    _Connection first = call.connections.single;
+    first.iceConnectionState = RTCIceConnectionState.RTCIceConnectionStateFailed;
+    first.onIceConnectionState!(
+        RTCIceConnectionState.RTCIceConnectionStateFailed);
+
+    expect(await call.session.prepareAnswer(call.options), isTrue);
+    call.session.answer(call.options);
+    await _turn();
+    expect(call.session.preparedAnswerNote, 'sent');
+    expect(call.session.preparedIceStateAtAnswer, 'new');
+    expect(call.socket.response(200), contains('s=answer-of-connection-2'));
+  });
+
+  test('answer pressed while the answer is made again: it waits for the new '
+      'one, and sends it once', () async {
+    _Ringing call = _Ringing();
+    await call.start();
+    await call.session.prepareAnswer(call.options);
+    _Connection.holdAnswer = Completer<void>();
+    Future<bool> again = call.session.prepareAnswer(call.options);
+    await _turn();
+    // One at a time.
+    expect(await call.session.prepareAnswer(call.options), isFalse);
+    expect(call.session.preparedAnswerTimes, 2);
+
+    call.session.answer(call.options);
+    await _turn();
+    expect(call.socket.statuses, isNot(contains(200)));
+    expect(_asked, isNot(contains('getUserMedia')));
+
+    _Connection.holdAnswer!.complete();
+    expect(await again, isTrue);
+    await _turn();
+    expect(
+        call.socket.statuses.where((int status) => status == 200), hasLength(1));
+    expect(call.socket.response(200), contains('s=answer-of-connection-2'));
+    expect(call.session.answerWaitedForPrepared, isTrue);
+    expect(call.connections, hasLength(2));
+  });
+
+  test('the new answer cannot be made: answer makes its own, and does not '
+      'hang', () async {
+    _Ringing call = _Ringing();
+    await call.start();
+    await call.session.prepareAnswer(call.options);
+    _Connection.failAnswer = true;
+    Future<bool> again = call.session.prepareAnswer(call.options);
+    call.session.answer(call.options);
+    expect(await again, isFalse);
+    _Connection.failAnswer = false;
+    await _turn();
+
+    expect(call.connections, hasLength(3));
+    expect(call.connections[0].disposed, isTrue);
+    expect(call.connections[1].disposed, isTrue);
+    expect(call.socket.response(200), contains('s=answer-of-connection-3'));
+    expect(call.session.preparedAnswerNote, 'preparationFailed');
+    expect(call.session.answeredFromPrepared, isFalse);
+  });
+
+  test('the call ends while the answer is made again: both connections are '
+      'closed', () async {
+    _Ringing call = _Ringing();
+    await call.start();
+    await call.session.prepareAnswer(call.options);
+    call.holdConnection = Completer<void>();
+    Future<bool> again = call.session.prepareAnswer(call.options);
+    await _turn();
+
+    call.socket.ondata!(_request('CANCEL'));
+    await _turn();
+    call.holdConnection!.complete();
+    expect(await again, isFalse);
+    await _turn();
+
+    expect(call.connections, hasLength(2));
+    expect(call.connections.every((_Connection c) => c.disposed), isTrue);
+    expect(_asked, isNot(contains('getUserMedia')));
+  });
+
   test('only an audio call is prepared', () async {
     _Ringing call = _Ringing();
     await call.start();
@@ -687,9 +809,8 @@ void main() {
 
     expect(await call.session.prepareAnswer(video), isFalse);
     expect(_asked, isEmpty);
-    // A second preparation beside one that is ready is refused too.
+    expect(call.session.preparedAnswerTimes, 0);
     expect(await call.session.prepareAnswer(call.options), isTrue);
-    expect(await call.session.prepareAnswer(call.options), isFalse);
     expect(call.connections, hasLength(1));
   });
 }
