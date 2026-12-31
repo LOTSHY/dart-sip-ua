@@ -19,15 +19,39 @@ Goal: a call in progress survives a network that disappears and comes back, or a
 | After a restart is answered, ICE has 8 seconds to connect. If it does not, a second restart is sent. If that fails too, the session ends with 408. | An answered re-INVITE does not prove that media flows. |
 | `terminate()` on a confirmed session while disconnected: the session ends locally as before, and the BYE is sent when the connection is back, within 30 seconds. | A BYE sent on a dead connection is lost, and the other side keeps the call until its own timeout. |
 
+## Answer prepared while the call rings
+
+Goal: the 200 OK of an incoming call goes out at the moment the user answers. Before, `answer()` made the peer connection, opened the microphone, set the offer, made the answer and waited for network addresses first, about 0.6 s on a phone.
+
+| Change | Why |
+| --- | --- |
+| `RTCSession.prepareAnswer(options)` (also on `Call`) makes the answer while the call rings: peer connection, offer set, one audio line that sends and receives with no track, answer made, addresses gathered. It sends no SIP message, opens no microphone and does not answer the call. It returns true when the answer is ready. | The slow steps are done before the tap. |
+| `answer()` after a `prepareAnswer()` that is ready sends the kept answer in the 200 OK at once, then opens the microphone and gives its track to the audio sender with `replaceTrack`. `answeredFromPrepared` says whether it did. | Nothing of the microphone is needed to send the answer. |
+| `answer()` while `prepareAnswer()` is still under way waits for it and then sends its answer. | Its steps are the ones `answer()` would do itself. |
+| `answer()` makes a new answer, as upstream does, when nothing was prepared, when the preparation failed, when the signaling connection dropped since, when the peer connection's ICE state is failed, disconnected or closed, or after `discardPreparedAnswer()` (also on `Call`). The prepared peer connection is closed first, with its listeners removed. | The addresses in a prepared answer belong to the network it was made on. |
+| While the session waits for the answer, ICE state changes of the prepared peer connection are only logged. | The peer connection starts its connectivity checks when the answer is made. A check that fails while the call rings must not end or "repair" a call that is not answered yet. |
+| A session that ends while an answer is prepared, or while one is being prepared, closes the peer connection, also when the connection is made only after the end. | No peer connection is left behind by a call that was cancelled, declined or answered elsewhere. |
+| The microphone cannot be opened after the prepared answer went out: `getUserMediaFailed` is emitted and the session ends with a BYE, cause `User Denied Media Access`, reason 480. | The 200 OK is already sent, so the call cannot be refused with 480 as upstream does. The cause is the same one. |
+| `mute()` before the microphone is attached: the track is switched off before it is given to the sender. | A user who mutes at once is never heard. |
+| `terminate()` on an incoming session that waits for its ACK registers its transaction listener with the event's type. | The listener was refused at run time (the request is not typed), `terminate()` threw, and the session never ended locally. The end after a microphone failure uses this path. |
+| `sessionPeerConnection` and `sessionUserMedia` in `rtc_session.dart` are what a session calls to make its peer connection and to open the microphone for an incoming call. | Tests replace them. They are not for applications. |
+
+Only an audio-only answer to an offer of one audio line that sends and receives is prepared (unified plan, no `mediaStream` option). For anything else `prepareAnswer()` returns false and does nothing.
+
+What leaves the device before the answer: the peer connection's connectivity checks (STUN) towards the addresses in the offer, and a DTLS handshake if those checks succeed. No audio: the sender has no track, and the microphone is not opened.
+
 ## Behaviour that differs from upstream without calling the new methods
 
 - ICE `failed` ends the session up to 15 seconds later than before, and a restart is tried first.
 - The restart that upstream already sent after 20 seconds of ICE `disconnected` now follows the rules above: real restart on web, new candidates, retry, at most 2 restarts.
 - A failed or unanswered restart re-INVITE no longer ends the session by itself. A 408 or 481 response still does.
 - A BYE for a session that ends while disconnected is sent later, on the next connection, where before it was dropped.
+- `terminate()` on an answered incoming session whose ACK has not come yet ends the session locally and sends the BYE when the ACK comes, as it was meant to; before, it threw and the session stayed.
 
 Everything else behaves as upstream.
 
 ## Tests
 
 `test/test_call_repair.dart` covers `reconnectNow()` and the candidate count. The session changes need a real peer connection and are not unit tested here.
+
+`test/prepared_answer_test.dart` covers the prepared answer with a fake peer connection and a fake microphone: nothing sent and no microphone before `answer()`, the 200 OK before the microphone is open, the fallbacks, the session ending at each stage, the microphone failing, and mute before the track. It does not cover what a real peer connection does with a line that has no track.
