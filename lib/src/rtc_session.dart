@@ -125,6 +125,10 @@ class RTCSession extends EventManager implements Owner {
 
   // answer() sent the answer that prepareAnswer() had made.
   bool _answeredFromPrepared = false;
+  String _preparedAnswerNote = 'notPrepared';
+  bool _answerWaitedForPrepared = false;
+  String? _preparedIceStateAtAnswer;
+  Duration? _preparedIceFailedAfter;
 
   // Default rtcOfferConstraints and rtcAnswerConstrainsts (passed in connect() or answer()).
   Map<String, dynamic>? _rtcOfferConstraints;
@@ -224,6 +228,28 @@ class RTCSession extends EventManager implements Owner {
   /// when it made its own (nothing was prepared, or what was prepared could
   /// not be used).
   bool get answeredFromPrepared => _answeredFromPrepared;
+
+  /// What [answer] did with the answer of [prepareAnswer], once it has
+  /// decided: 'sent'; or why it made its own: 'notPrepared',
+  /// 'preparationFailed', 'networkChanged' (the signaling connection dropped
+  /// since, or [discardPreparedAnswer]), 'connectionFailed' (the prepared
+  /// peer connection's ICE state, see [preparedIceStateAtAnswer]) or
+  /// 'notUsable' (the options of [answer] ask for something else).
+  String get preparedAnswerNote => _preparedAnswerNote;
+
+  /// True when [answer] came while [prepareAnswer] was still under way, and
+  /// waited for it.
+  bool get answerWaitedForPrepared => _answerWaitedForPrepared;
+
+  /// The ICE state of the prepared peer connection when [answer] looked at
+  /// it ('new', 'checking', 'connected', 'failed', ...); null when there was
+  /// none.
+  String? get preparedIceStateAtAnswer => _preparedIceStateAtAnswer;
+
+  /// How long after [prepareAnswer] began the prepared peer connection's
+  /// ICE state first became failed, while the call still rang; null when it
+  /// did not. Nothing is rebuilt then: [answer] makes its own answer.
+  Duration? get preparedIceFailedAfter => _preparedIceFailedAfter;
 
   @override
   int get TerminatedCode => RtcSessionState.terminated.index;
@@ -664,6 +690,14 @@ class RTCSession extends EventManager implements Owner {
         ice != RTCIceConnectionState.RTCIceConnectionStateClosed;
   }
 
+  String? _iceStateName(RTCIceConnectionState? state) {
+    if (state == null) {
+      return null;
+    }
+    String name = state.name.replaceFirst('RTCIceConnectionState', '');
+    return name.isEmpty ? null : name[0].toLowerCase() + name.substring(1);
+  }
+
   void _forgetPreparedAnswer() {
     _PreparedAnswer? prepared = _preparedAnswer;
     if (prepared == null) {
@@ -927,21 +961,31 @@ class RTCSession extends EventManager implements Owner {
     if (prepared != null) {
       // A preparation still under way is waited for: its steps are the ones
       // that would be done here.
+      _answerWaitedForPrepared = !prepared.done.isCompleted;
       bool ready = await prepared.done.future;
       if (_state == RtcSessionState.terminated) {
         return;
       }
       _forgetPreparedAnswer();
-      if (ready &&
-          mediaStream == null &&
-          sdpSemantics == 'unified-plan' &&
-          _audioOnly(mediaConstraints) &&
-          mediaConstraints['audio'] == true &&
-          _preparedAnswerUsable(prepared)) {
+      _preparedIceStateAtAnswer = _iceStateName(_connection?.iceConnectionState);
+      if (!ready) {
+        _preparedAnswerNote = 'preparationFailed';
+      } else if (mediaStream != null ||
+          sdpSemantics != 'unified-plan' ||
+          !_audioOnly(mediaConstraints) ||
+          mediaConstraints['audio'] != true) {
+        _preparedAnswerNote = 'notUsable';
+      } else if (prepared.stale || !_ua.isConnected()) {
+        _preparedAnswerNote = 'networkChanged';
+      } else if (!_preparedAnswerUsable(prepared)) {
+        _preparedAnswerNote = 'connectionFailed';
+      } else {
+        _preparedAnswerNote = 'sent';
         _answerPrepared(prepared, request, extraHeaders, mediaConstraints);
         return;
       }
-      logger.d('answer() | the prepared answer is not used');
+      logger.i('answer() | the prepared answer is not used: '
+          '$_preparedAnswerNote, ICE $_preparedIceStateAtAnswer');
       await _releaseConnection();
       if (_state == RtcSessionState.terminated) {
         return;
@@ -2278,6 +2322,14 @@ class RTCSession extends EventManager implements Owner {
         // A connection made by prepareAnswer() while the call rings: there
         // is no call to repair or to end yet. answer() reads the state.
         logger.d('ICE State change before the answer: $state');
+        _PreparedAnswer? prepared = _preparedAnswer;
+        if (state == RTCIceConnectionState.RTCIceConnectionStateFailed &&
+            prepared != null &&
+            _preparedIceFailedAfter == null) {
+          _preparedIceFailedAfter = prepared.since.elapsed;
+          logger.w('The prepared connection failed its checks after '
+              '${_preparedIceFailedAfter!.inMilliseconds} ms of ringing.');
+        }
         return;
       }
 
@@ -4185,6 +4237,9 @@ class RTCSession extends EventManager implements Owner {
 /// The answer to an incoming call made ahead of the answer, while the call
 /// rings. See [RTCSession.prepareAnswer].
 class _PreparedAnswer {
+  /// Runs from the start of the preparation.
+  final Stopwatch since = Stopwatch()..start();
+
   /// Completes when the preparation is over: true when [sdp] can be sent.
   final Completer<bool> done = Completer<bool>();
 

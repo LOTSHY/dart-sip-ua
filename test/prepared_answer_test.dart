@@ -392,6 +392,10 @@ void main() {
     expect(_asked, isNot(contains('replaceTrack#1')));
     expect(call.connections, hasLength(1));
     expect(call.session.answeredFromPrepared, isTrue);
+    expect(call.session.preparedAnswerNote, 'sent');
+    expect(call.session.answerWaitedForPrepared, isFalse);
+    expect(call.session.preparedIceStateAtAnswer, 'new');
+    expect(call.session.preparedIceFailedAfter, isNull);
 
     call.holdMicrophone!.complete();
     await _turn();
@@ -425,6 +429,8 @@ void main() {
     ]);
     expect(call.socket.statuses.last, 200);
     expect(call.session.answeredFromPrepared, isFalse);
+    expect(call.session.preparedAnswerNote, 'notPrepared');
+    expect(call.session.preparedIceStateAtAnswer, isNull);
     expect(call.count<EventCallAccepted>(), 1);
   });
 
@@ -448,6 +454,7 @@ void main() {
         call.socket.statuses.where((int status) => status == 200), hasLength(1));
     expect(call.connections, hasLength(1));
     expect(call.session.answeredFromPrepared, isTrue);
+    expect(call.session.answerWaitedForPrepared, isTrue);
     expect(_asked.last, 'replaceTrack#1');
   });
 
@@ -515,6 +522,8 @@ void main() {
     await _turn();
     expect(call.events, isEmpty);
     expect(call.session.isInProgress(), isTrue);
+    // Noted, for whoever wants to know how long a ring it took.
+    expect(call.session.preparedIceFailedAfter, isNotNull);
 
     call.session.answer(call.options);
     await _turn();
@@ -526,6 +535,8 @@ void main() {
     expect(call.socket.statuses.last, 200);
     expect(call.socket.response(200), contains('s=answer-of-connection-2'));
     expect(call.session.answeredFromPrepared, isFalse);
+    expect(call.session.preparedAnswerNote, 'connectionFailed');
+    expect(call.session.preparedIceStateAtAnswer, 'failed');
     expect(_asked.sublist(_asked.indexOf('createPeerConnection#2')), <String>[
       'createPeerConnection#2',
       'getUserMedia',
@@ -552,6 +563,7 @@ void main() {
     expect(call.connections.first.disposed, isTrue);
     expect(call.socket.response(200), contains('s=answer-of-connection-2'));
     expect(call.session.answeredFromPrepared, isFalse);
+    expect(call.session.preparedAnswerNote, 'networkChanged');
   });
 
   test('the signaling connection dropped since the answer was prepared: '

@@ -36,6 +36,8 @@ Goal: the 200 OK of an incoming call goes out at the moment the user answers. Be
 | `terminate()` on an incoming session that waits for its ACK registers its transaction listener with the event's type. | The listener was refused at run time (the request is not typed), `terminate()` threw, and the session never ended locally. The end after a microphone failure uses this path. |
 | `sessionPeerConnection` and `sessionUserMedia` in `rtc_session.dart` are what a session calls to make its peer connection and to open the microphone for an incoming call. | Tests replace them. They are not for applications. |
 
+`preparedAnswerNote`, `answerWaitedForPrepared`, `preparedIceStateAtAnswer` and `preparedIceFailedAfter` on the session say, for an application's own records, what `answer()` did with the prepared answer and why, and whether the prepared peer connection's checks failed while the call still rang. Nothing is rebuilt when they fail: `answer()` makes its own answer.
+
 Only an audio-only answer to an offer of one audio line that sends and receives is prepared (unified plan, no `mediaStream` option). For anything else `prepareAnswer()` returns false and does nothing.
 
 What leaves the device before the answer: the peer connection's connectivity checks (STUN) towards the addresses in the offer, and a DTLS handshake if those checks succeed. No audio: the sender has no track, and the microphone is not opened.
