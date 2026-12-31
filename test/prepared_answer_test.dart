@@ -192,9 +192,13 @@ class _Connection extends RTCPeerConnection {
   @override
   RTCPeerConnectionState? get connectionState => null;
 
+  String? offer;
+
   @override
-  Future<void> setRemoteDescription(RTCSessionDescription description) async =>
-      _asked.add('setRemoteDescription#$number');
+  Future<void> setRemoteDescription(RTCSessionDescription description) async {
+    _asked.add('setRemoteDescription#$number');
+    offer = description.sdp;
+  }
 
   @override
   Future<List<RTCRtpTransceiver>> getTransceivers() async =>
@@ -640,6 +644,39 @@ void main() {
 
     expect(_asked, containsAllInOrder(<String>['track.stop', 'stream.dispose']));
     expect(_asked, isNot(contains('replaceTrack#1')));
+  });
+
+  test('withoutRemoteStream: the offer is set with its track in no stream',
+      () async {
+    _Ringing call = _Ringing();
+    await call.start();
+    await call.session
+        .prepareAnswer(call.options, withoutRemoteStream: true);
+    // The offer of this test names no stream at all: said outright.
+    expect(call.connections.single.offer, contains('a=msid:- audio\r\n'));
+
+    const String named = 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n'
+        'a=msid-semantic: WMS 5f1c\r\n'
+        'a=mid:0\r\n'
+        'a=msid:5f1c 9a2b\r\n'
+        'a=ssrc:1001 cname:x\r\n'
+        'a=ssrc:1001 msid:5f1c 9a2b\r\n'
+        'a=ssrc:1001 mslabel:5f1c\r\n'
+        'a=ssrc:1001 label:9a2b\r\n';
+    expect(
+        sdpWithoutRemoteStream(named),
+        'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n'
+        'a=msid-semantic: WMS\r\n'
+        'a=mid:0\r\n'
+        'a=msid:- 9a2b\r\n'
+        'a=ssrc:1001 cname:x\r\n');
+  });
+
+  test('without withoutRemoteStream the offer is set as it came', () async {
+    _Ringing call = _Ringing();
+    await call.start();
+    await call.session.prepareAnswer(call.options);
+    expect(call.connections.single.offer, isNot(contains('a=msid')));
   });
 
   test('only an audio call is prepared', () async {

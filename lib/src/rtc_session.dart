@@ -36,6 +36,41 @@ Future<MediaStream> Function(Map<String, dynamic> mediaConstraints)
     sessionUserMedia = (Map<String, dynamic> mediaConstraints) =>
         navigator.mediaDevices.getUserMedia(mediaConstraints);
 
+/// [sdp] with its one audio line saying that its track belongs to no
+/// stream (`a=msid:- track`), whatever it said before.
+///
+/// The peer connection then reports the remote track without a stream. On
+/// Android the audio library starts the call's audio (call mode, audio
+/// focus, route) when a remote audio track arrives with a stream; an offer
+/// set while the call still rings must not do that.
+String sdpWithoutRemoteStream(String sdp) {
+  String newline = sdp.contains('\r\n') ? '\r\n' : '\n';
+  List<String> lines = sdp.split(newline);
+  List<String> result = <String>[];
+  bool named = false;
+  RegExp ofSsrc = RegExp(r'^a=ssrc:\d+ (msid|mslabel|label):');
+  for (String line in lines) {
+    if (line.startsWith('a=msid:')) {
+      List<String> parts = line.substring(7).trim().split(RegExp(r'\s+'));
+      result.add(parts.length > 1 ? 'a=msid:- ${parts[1]}' : 'a=msid:- audio');
+      named = true;
+    } else if (line.startsWith('a=msid-semantic:')) {
+      result.add('a=msid-semantic: WMS');
+    } else if (!ofSsrc.hasMatch(line)) {
+      result.add(line);
+    }
+  }
+  if (!named) {
+    // Said outright: with nothing said, a stream is made up for the track.
+    int end = result.length;
+    while (end > 0 && result[end - 1].isEmpty) {
+      end--;
+    }
+    result.insert(end, 'a=msid:- audio');
+  }
+  return result.join(newline);
+}
+
 enum RtcSessionState {
   none, // STATUS_NULL
   inviteSent, // STATUS_INVITE_SENT
@@ -555,11 +590,20 @@ class RTCSession extends EventManager implements Owner {
   /// sends and receives is prepared, for an audio-only answer with a
   /// microphone that [answer] opens (unified plan, no 'mediaStream').
   ///
+  /// With [withoutRemoteStream] the offer is set with its audio track in no
+  /// stream (see [sdpWithoutRemoteStream]): no 'stream' event of the remote
+  /// side is emitted for this session, before or after the answer. For
+  /// Android, where a remote audio track that arrives with a stream puts the
+  /// device in call mode at once, while the call still rings, and where the
+  /// remote audio is played without the stream. Not for a browser, which
+  /// plays the remote audio from that stream.
+  ///
   /// Returns true when the answer is ready. Returns false when nothing was
   /// prepared or the preparation failed; [answer] then works as it does
   /// without this call. A session that ends meanwhile releases what was
   /// prepared.
-  Future<bool> prepareAnswer(Map<String, dynamic> options) async {
+  Future<bool> prepareAnswer(Map<String, dynamic> options,
+      {bool withoutRemoteStream = false}) async {
     logger.d('prepareAnswer()');
     if (_direction != Direction.incoming ||
         _state != RtcSessionState.waitingForAnswer ||
@@ -595,7 +639,8 @@ class RTCSession extends EventManager implements Owner {
           pcConfig,
           options['rtcConstraints'] ?? <String, dynamic>{},
           // A copy: making the description writes to its constraints.
-          <String, dynamic>{...?options['rtcAnswerConstraints']});
+          <String, dynamic>{...?options['rtcAnswerConstraints']},
+          withoutRemoteStream);
     } catch (error) {
       logger.w('prepareAnswer() failed: $error');
     }
@@ -640,14 +685,18 @@ class RTCSession extends EventManager implements Owner {
       _PreparedAnswer prepared,
       Map<String, dynamic> pcConfig,
       Map<String, dynamic> rtcConstraints,
-      Map<String, dynamic> rtcAnswerConstraints) async {
+      Map<String, dynamic> rtcAnswerConstraints,
+      bool withoutRemoteStream) async {
     await _createRTCConnection(pcConfig, rtcConstraints);
     if (_sessionIsOver()) {
       return false;
     }
 
     logger.d('emit "sdp"');
-    final String? processedSDP = _sdpOfferToWebRTC(_request.body);
+    String? processedSDP = _sdpOfferToWebRTC(_request.body);
+    if (withoutRemoteStream && processedSDP != null) {
+      processedSDP = sdpWithoutRemoteStream(processedSDP);
+    }
     emit(EventSdp(
         originator: Originator.remote, type: SdpType.offer, sdp: processedSDP));
     await _connection!.setRemoteDescription(

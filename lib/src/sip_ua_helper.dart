@@ -648,9 +648,11 @@ class Call {
 
   /// Makes the answer ahead of [answer], while the call rings. See
   /// [RTCSession.prepareAnswer].
-  Future<bool> prepareAnswer(Map<String, dynamic> options) {
+  Future<bool> prepareAnswer(Map<String, dynamic> options,
+      {bool withoutRemoteStream = false}) {
     assert(_session != null, 'ERROR(prepareAnswer): rtc session is invalid!');
-    return _session.prepareAnswer(options);
+    return _session.prepareAnswer(options,
+        withoutRemoteStream: withoutRemoteStream);
   }
 
   /// See [RTCSession.discardPreparedAnswer].
