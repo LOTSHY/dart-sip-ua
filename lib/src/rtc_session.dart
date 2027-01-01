@@ -25,6 +25,17 @@ import 'transactions/transaction_base.dart';
 import 'ua.dart';
 import 'utils.dart' as utils;
 
+/// How a session makes its peer connection. Replaced in tests only.
+Future<RTCPeerConnection> Function(Map<String, dynamic> configuration,
+        [Map<String, dynamic> constraints]) sessionPeerConnection =
+    createPeerConnection;
+
+/// How a session opens the microphone for an incoming call. Replaced in
+/// tests only.
+Future<MediaStream> Function(Map<String, dynamic> mediaConstraints)
+    sessionUserMedia = (Map<String, dynamic> mediaConstraints) =>
+        navigator.mediaDevices.getUserMedia(mediaConstraints);
+
 enum RtcSessionState {
   none, // STATUS_NULL
   inviteSent, // STATUS_INVITE_SENT
@@ -603,7 +614,7 @@ class RTCSession extends EventManager implements Owner {
         mediaConstraints['video'] != null) {
       _localMediaStreamLocallyGenerated = true;
       try {
-        stream = await navigator.mediaDevices.getUserMedia(mediaConstraints);
+        stream = await sessionUserMedia(mediaConstraints);
         emit(EventStream(
             session: this, originator: Originator.local, stream: stream));
       } catch (error) {
@@ -832,7 +843,9 @@ class RTCSession extends EventManager implements Owner {
           };
 
           // .., or when the INVITE transaction times out
-          _request.server_transaction.on(EventStateChanged(),
+          // The event's type is given: the request is not typed, and the
+          // listener would be refused when this runs.
+          _request.server_transaction.on<EventStateChanged>(EventStateChanged(),
               (EventStateChanged state) {
             if (_request.server_transaction.state ==
                 TransactionState.TERMINATED) {
@@ -1591,23 +1604,10 @@ class RTCSession extends EventManager implements Owner {
       return;
     }
     _state = RtcSessionState.terminated;
-    // Terminate RTC.
-    if (_connection != null) {
-      try {
-        await _connection!.close();
-        await _connection!.dispose();
-        _connection = null;
-      } catch (error) {
-        logger.e(
-            'close() | error closing the RTCPeerConnection: ${error.toString()}');
-      }
-    }
-    // Close local MediaStream if it was not given by the user.
-    if (_localMediaStream != null && _localMediaStreamLocallyGenerated) {
-      logger.d('close() | closing local MediaStream');
-      await _localMediaStream!.dispose();
-      _localMediaStream = null;
-    }
+    // Signaling is closed before the media, which is closed in steps that
+    // are waited for: terminate() on a session that waits for its ACK puts
+    // the dialog back right after this call, for the ACK and the BYE, and a
+    // dialog closed after that wait would take it away again.
 
     // Terminate signaling.
 
@@ -1638,6 +1638,24 @@ class RTCSession extends EventManager implements Owner {
     _referSubscribers.clear();
 
     _ua.destroyRTCSession(this);
+
+    // Terminate RTC.
+    if (_connection != null) {
+      try {
+        await _connection!.close();
+        await _connection!.dispose();
+        _connection = null;
+      } catch (error) {
+        logger.e(
+            'close() | error closing the RTCPeerConnection: ${error.toString()}');
+      }
+    }
+    // Close local MediaStream if it was not given by the user.
+    if (_localMediaStream != null && _localMediaStreamLocallyGenerated) {
+      logger.d('close() | closing local MediaStream');
+      await _localMediaStream!.dispose();
+      _localMediaStream = null;
+    }
   }
 
   /**
@@ -1712,7 +1730,7 @@ class RTCSession extends EventManager implements Owner {
 
   Future<void> _createRTCConnection(Map<String, dynamic> pcConfig,
       Map<String, dynamic> rtcConstraints) async {
-    _connection = await createPeerConnection(pcConfig, rtcConstraints);
+    _connection = await sessionPeerConnection(pcConfig, rtcConstraints);
     _connection!.onIceConnectionState = (RTCIceConnectionState state) {
       if (_state == RtcSessionState.terminated ||
           _state == RtcSessionState.canceled) {
