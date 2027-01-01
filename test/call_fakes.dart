@@ -44,7 +44,8 @@ String localSdp(int connection) => 'v=0\r\n'
     'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n'
     'c=IN IP4 0.0.0.0\r\n'
     'a=mid:0\r\n'
-    'a=sendrecv\r\n';
+    'a=sendrecv\r\n'
+    '${FakeConnection.noCandidates ? '' : 'a=candidate:1 1 udp 2113937151 192.0.2.7 50000 typ host\r\n'}';
 
 /// A socket that is connected, and keeps what the UA sends.
 class FakeSocket extends SIPUASocketInterface {
@@ -174,6 +175,9 @@ class FakeConnection extends RTCPeerConnection {
   /// Setting the offer fails.
   static bool failOffer = false;
 
+  /// No network address is found for a local description.
+  static bool noCandidates = false;
+
   @override
   RTCIceConnectionState? iceConnectionState =
       RTCIceConnectionState.RTCIceConnectionStateNew;
@@ -208,6 +212,18 @@ class FakeConnection extends RTCPeerConnection {
     asked.add('createAnswer#$number');
     await holdAnswer?.future;
     return RTCSessionDescription(localSdp(number), 'answer');
+  }
+
+  @override
+  Future<void> restartIce() async => asked.add('restartIce#$number');
+
+  @override
+  Future<RTCSessionDescription> createOffer(
+      [Map<String, dynamic>? constraints]) async {
+    asked.add(constraints?['mandatory']?['IceRestart'] == true
+        ? 'createRestartOffer#$number'
+        : 'createOffer#$number');
+    return RTCSessionDescription(localSdp(number), 'offer');
   }
 
   @override
@@ -279,6 +295,7 @@ class RingingCall {
     asked.clear();
     FakeConnection.holdAnswer = null;
     FakeConnection.failOffer = false;
+    FakeConnection.noCandidates = false;
     sessionPeerConnection = (Map<String, dynamic> configuration,
         [Map<String, dynamic>? constraints]) async {
       FakeConnection connection = FakeConnection(connections.length + 1);
@@ -338,6 +355,21 @@ class RingingCall {
         'From: "Caller" <sip:server@server.invalid>;tag=1928301774\r\n'
         'Call-ID: a84b4c76e66710\r\n'
         'CSeq: 314159 $method\r\n'
+        'Contact: <sip:server@server.invalid;transport=ws>\r\n'
+        '${body.isEmpty ? '' : 'Content-Type: application/sdp\r\n'}'
+        'Content-Length: ${body.length}\r\n'
+        '\r\n'
+        '$body';
+  }
+
+  /// The far side's 200 OK to the last [method] request this side sent.
+  String ok(String method, {String body = ''}) {
+    String sent = socket.requests(method).last;
+    String header(String name) =>
+        RegExp('\r\n$name: [^\r]*').firstMatch(sent)!.group(0)!;
+    return 'SIP/2.0 200 OK'
+        '${header('Via')}${header('To')}${header('From')}'
+        '${header('Call-ID')}${header('CSeq')}\r\n'
         'Contact: <sip:server@server.invalid;transport=ws>\r\n'
         '${body.isEmpty ? '' : 'Content-Type: application/sdp\r\n'}'
         'Content-Length: ${body.length}\r\n'

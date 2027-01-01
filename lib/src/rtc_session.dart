@@ -134,6 +134,13 @@ class RTCSession extends EventManager implements Owner {
   Timer? _iceDisconnectTimer;
   bool _isAttemptingIceRestart = false;
 
+  /// How long a session whose ICE connection failed is kept, while an ICE
+  /// restart may still repair it, before it ends with 408.
+  static Duration iceFailedGracePeriod = const Duration(seconds: 15);
+
+  // Ends the session if ICE is still not connected after it failed.
+  Timer? _iceGiveUpTimer;
+
   // SIP Timers.
   final SIPTimers _timers = SIPTimers();
 
@@ -1234,6 +1241,14 @@ class RTCSession extends EventManager implements Owner {
         options!['onFailed']?.call(status);
         return;
       }
+      if (options!['iceRestart'] == true &&
+          _state != RtcSessionState.terminated) {
+        // An ICE restart that was not sent or got no answer changed nothing
+        // on the far side: the session goes on.
+        _rollbackLocalOffer();
+        options['onFailed']?.call(0);
+        return;
+      }
       terminate(<String, dynamic>{
         'cause': DartSIP_C.CausesType.WEBRTC_ERROR,
         'status_code': 500,
@@ -1262,7 +1277,8 @@ class RTCSession extends EventManager implements Owner {
         _sendReinvite(<String, dynamic>{
           'eventHandlers': handlers,
           'rtcOfferConstraints': rtcOfferConstraints,
-          'extraHeaders': options['extraHeaders']
+          'extraHeaders': options['extraHeaders'],
+          'iceRestart': options['iceRestart']
         });
       }
     }
@@ -1618,6 +1634,7 @@ class RTCSession extends EventManager implements Owner {
     clearTimeout(_timers.userNoAnswerTimer);
 
     _iceDisconnectTimer?.cancel();
+    _iceGiveUpTimer?.cancel();
 
     // Clear Session Timers.
     clearTimeout(_sessionTimers.timer);
@@ -1710,7 +1727,56 @@ class RTCSession extends EventManager implements Owner {
     }, Timers.TIMER_H);
   }
 
+  /// Rebuilds the media path of a confirmed session with an ICE restart,
+  /// sent as a re-INVITE.
+  ///
+  /// The session does it itself when ICE fails or stays disconnected. An
+  /// application calls it when it knows that the old path is gone, typically
+  /// when the UA is registered again after the signaling connection was lost
+  /// during the call: the new connection usually means a new address.
+  ///
+  /// Returns false, and does nothing, when the session is not confirmed, a
+  /// restart is under way, the signaling connection is down, or another
+  /// re-INVITE or UPDATE is in progress.
+  bool restartIce() {
+    if (_state != RtcSessionState.confirmed ||
+        _isAttemptingIceRestart ||
+        !_ua.isConnected() ||
+        !_isReadyToReOffer()) {
+      return false;
+    }
+    logger.i('Restarting ICE.');
+    _isAttemptingIceRestart = true;
+    _iceRestart();
+    return true;
+  }
+
+  /// The restart re-INVITE was answered, or it was not sent, refused or
+  /// lost. One that did not get through changed nothing on the far side, and
+  /// is tried again while ICE is not connected.
+  void _iceRestartOver(bool answered) {
+    _isAttemptingIceRestart = false;
+    if (!answered &&
+        _state == RtcSessionState.confirmed &&
+        !_iceIsConnected()) {
+      Timer(const Duration(seconds: 1), restartIce);
+    }
+  }
+
+  bool _iceIsConnected() {
+    RTCIceConnectionState? state = _connection?.iceConnectionState;
+    return state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+        state == RTCIceConnectionState.RTCIceConnectionStateCompleted;
+  }
+
   void _iceRestart() async {
+    // A browser restarts ICE only because of this call, and ignores the
+    // 'IceRestart' constraint set below, which the native libraries read.
+    try {
+      await _connection?.restartIce();
+    } catch (error) {
+      logger.d('RTCPeerConnection.restartIce() failed: $error');
+    }
     // A copy, so later offers don't restart ICE too.
     Map<String, dynamic> offerConstraints = <String, dynamic>{
       'optional': <dynamic>[],
@@ -1722,10 +1788,15 @@ class RTCSession extends EventManager implements Owner {
     };
     // The constraints go in 'rtcOfferConstraints', and 'video: false' keeps
     // renegotiate() from taking the restart for an upgrade to video.
-    renegotiate(options: <String, dynamic>{
+    bool started = renegotiate(options: <String, dynamic>{
       'rtcOfferConstraints': offerConstraints,
       'mediaConstraints': <String, dynamic>{'audio': true, 'video': false},
-    });
+      'iceRestart': true,
+      'onFailed': (int status) => _iceRestartOver(false),
+    }, done: (IncomingMessage? response) => _iceRestartOver(true));
+    if (!started) {
+      _iceRestartOver(false);
+    }
   }
 
   Future<void> _createRTCConnection(Map<String, dynamic> pcConfig,
@@ -1743,11 +1814,23 @@ class RTCSession extends EventManager implements Owner {
       if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
         logger.e('ICE Connection State Failed.');
         _iceDisconnectTimer?.cancel();
-        terminate(<String, dynamic>{
-          'cause': DartSIP_C.CausesType.RTP_TIMEOUT,
-          'status_code': 408,
-          'reason_phrase': 'ICE Connection Failed'
+        // 'failed' is often temporary: an ICE restart can bring the media
+        // back, for example after a change of network. The session is kept
+        // for a grace period, and ends as it did before if ICE is still not
+        // connected then. A restart is tried now if the signaling connection
+        // is up; if it is down, the application calls restartIce() when it
+        // is back.
+        _iceGiveUpTimer ??= Timer(iceFailedGracePeriod, () {
+          _iceGiveUpTimer = null;
+          if (_state != RtcSessionState.terminated && !_iceIsConnected()) {
+            terminate(<String, dynamic>{
+              'cause': DartSIP_C.CausesType.RTP_TIMEOUT,
+              'status_code': 408,
+              'reason_phrase': 'ICE Connection Failed'
+            });
+          }
         });
+        restartIce();
       } else if (state ==
           RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
         logger.w('ICE Connection State Disconnected.');
@@ -1784,6 +1867,8 @@ class RTCSession extends EventManager implements Owner {
         } else {
           logger.i('ICE Connection State Connected/Completed.');
         }
+        _iceGiveUpTimer?.cancel();
+        _iceGiveUpTimer = null;
       } else if (state == RTCIceConnectionState.RTCIceConnectionStateClosed) {
         // Connection closed locally, usually via _connection.close() called by terminate()
         logger.i('ICE Connection State Closed.'); // Use logger.i
@@ -1899,6 +1984,16 @@ class RTCSession extends EventManager implements Owner {
         RTCSessionDescription? desc = await _connection!.getLocalDescription();
         completer.complete(_emitLocalSdp(type, desc!));
       }
+    }
+
+    if (type == SdpType.offer &&
+        constraints['mandatory']?['IceRestart'] == true) {
+      // The gathering state kept from the first negotiation is 'complete':
+      // left so, the offer would be taken before the new candidates exist.
+      // The limit is for a platform that reports no gathering state for a
+      // restart.
+      _iceGatheringState = RTCIceGatheringState.RTCIceGatheringStateNew;
+      setTimeout(() => ready(), 3000);
     }
 
     _connection!.onIceGatheringState = (RTCIceGatheringState state) {
@@ -2861,6 +2956,15 @@ class RTCSession extends EventManager implements Owner {
       RTCSessionDescription desc =
           await _createLocalDescription(SdpType.offer, rtcOfferConstraints);
       String? sdp = _mangleOffer(desc.sdp);
+      // An ICE restart is a repair attempt: when it cannot be sent or is
+      // lost, the session goes on and the restart can be tried again. An
+      // offer with no candidate would restart ICE into nothing.
+      final bool iceRestart = options['iceRestart'] == true;
+      if (iceRestart &&
+          (!(sdp?.contains('a=candidate:') ?? false) || !_ua.isConnected())) {
+        onFailed();
+        return;
+      }
       logger.d('emit "sdp"');
       emit(EventSdp(
           originator: Originator.local, type: SdpType.offer, sdp: sdp));
@@ -2874,9 +2978,17 @@ class RTCSession extends EventManager implements Owner {
         onFailed(event.response);
       });
       handlers.on(EventOnTransportError(), (EventOnTransportError event) {
+        if (iceRestart) {
+          onFailed();
+          return;
+        }
         onTransportError(); // Do nothing because session ends.
       });
       handlers.on(EventOnRequestTimeout(), (EventOnRequestTimeout event) {
+        if (iceRestart) {
+          onFailed();
+          return;
+        }
         onRequestTimeout(); // Do nothing because session ends.
       });
       handlers.on(EventOnDialogError(), (EventOnDialogError event) {
