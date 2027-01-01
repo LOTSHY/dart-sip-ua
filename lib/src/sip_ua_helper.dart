@@ -646,6 +646,14 @@ class Call {
     _session.answer(options);
   }
 
+  /// Makes the answer ahead of [answer], while the call rings. See
+  /// [RTCSession.prepareAnswer].
+  Future<bool> prepareAnswer(Map<String, dynamic> options) =>
+      _session.prepareAnswer(options);
+
+  /// See [RTCSession.discardPreparedAnswer].
+  void discardPreparedAnswer() => _session.discardPreparedAnswer();
+
   void refer(String target) {
     assert(_session != null, 'ERROR(refer): rtc session is invalid!');
     ReferSubscriber refer = _session.refer(target)!;

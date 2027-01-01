@@ -245,6 +245,7 @@ class FakeConnection extends RTCPeerConnection {
     return transceiver.sender..given = track;
   }
 
+  @override
   Future<void> close() async {
     asked.add('close#$number');
     closed = true;
@@ -348,8 +349,10 @@ class RingingCall {
           .firstMatch(socket.response(200))!
           .group(1)!;
     }
+    // A CANCEL belongs to the INVITE's transaction; anything else is new.
+    String branch = method == 'CANCEL' ? '' : method.replaceFirst('INVITE', '');
     return '$method sip:alice@127.0.0.1 SIP/2.0\r\n'
-        'Via: SIP/2.0/WS server.invalid;branch=z9hG4bK776asdhds$method\r\n'
+        'Via: SIP/2.0/WS server.invalid;branch=z9hG4bK776asdhds$branch\r\n'
         'Max-Forwards: 70\r\n'
         'To: <sip:alice@127.0.0.1>$tag\r\n'
         'From: "Caller" <sip:server@server.invalid>;tag=1928301774\r\n'

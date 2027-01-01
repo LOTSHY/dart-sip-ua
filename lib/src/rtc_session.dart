@@ -120,6 +120,10 @@ class RTCSession extends EventManager implements Owner {
   // Is late SDP being negotiated.
   bool _late_sdp = false;
 
+  // The answer made while the call rings (prepareAnswer()); null without one.
+  _PreparedAnswer? _preparedAnswer;
+  bool _answeredFromPrepared = false;
+
   // Default rtcOfferConstraints and rtcAnswerConstrainsts (passed in connect() or answer()).
   Map<String, dynamic>? _rtcOfferConstraints;
   Map<String, dynamic>? _rtcAnswerConstraints;
@@ -186,6 +190,10 @@ class RTCSession extends EventManager implements Owner {
   dynamic get request => _request;
 
   RTCPeerConnection? get connection => _connection;
+
+  /// True when [answer] sent the answer that [prepareAnswer] had made; false
+  /// when it made its own.
+  bool get answeredFromPrepared => _answeredFromPrepared;
 
   @override
   int get TerminatedCode => RtcSessionState.terminated.index;
@@ -477,8 +485,239 @@ class RTCSession extends EventManager implements Owner {
     _progress(Originator.local, null);
   }
 
+  /// Makes the answer to an incoming call ahead of [answer], while the call
+  /// rings, so that [answer] only has to send it.
+  ///
+  /// It makes the peer connection, sets the offer, makes an audio answer
+  /// that sends and receives, with no track to send from, and gathers the
+  /// network addresses. No SIP message is sent, the microphone is not opened
+  /// and the call is not answered: all of that happens in [answer]. The peer
+  /// connection does start its connectivity checks towards the addresses in
+  /// the offer.
+  ///
+  /// [options] are those of [answer]. Only an audio-only answer to an offer
+  /// of one audio line that sends and receives is prepared (unified plan, no
+  /// 'mediaStream').
+  ///
+  /// Called again while the call still rings, it releases the answer made
+  /// before, with its peer connection, and makes a new one: for a call that
+  /// rings longer than the connectivity checks of a peer connection last. An
+  /// [answer] that comes meanwhile waits for the new one.
+  ///
+  /// Returns true when the answer is ready. Returns false when nothing was
+  /// prepared (also while a preparation is under way) or the preparation
+  /// failed; [answer] then works as it does without this call.
+  Future<bool> prepareAnswer(Map<String, dynamic> options) async {
+    logger.d('prepareAnswer()');
+    _PreparedAnswer? before = _preparedAnswer;
+    Map<String, dynamic> pcConfig =
+        options['pcConfig'] ?? <String, dynamic>{'iceServers': <dynamic>[]};
+    Map<String, dynamic> mediaConstraints =
+        options['mediaConstraints'] ?? <String, dynamic>{};
+    if (_direction != Direction.incoming ||
+        _state != RtcSessionState.waitingForAnswer ||
+        _late_sdp ||
+        (before != null && !before.done.isCompleted) ||
+        (before == null && _connection != null) ||
+        options['mediaStream'] != null ||
+        (pcConfig['sdpSemantics'] ?? 'unified-plan') != 'unified-plan' ||
+        mediaConstraints['audio'] == false ||
+        (mediaConstraints['video'] ?? false) != false ||
+        !_offersOneFullAudioLine()) {
+      return false;
+    }
+
+    // In its place from this moment: an answer() that comes now waits for it.
+    _PreparedAnswer prepared = _PreparedAnswer();
+    _preparedAnswer = prepared;
+    bool ready = false;
+    try {
+      // The one made before goes.
+      await _releaseConnection();
+      if (_state != RtcSessionState.terminated) {
+        await _createRTCConnection(
+            pcConfig, options['rtcConstraints'] ?? <String, dynamic>{});
+        ready = await _makePreparedAnswer(
+            prepared,
+            // A copy: making the description writes to its constraints.
+            <String, dynamic>{...?options['rtcAnswerConstraints']});
+      }
+    } catch (error) {
+      logger.w('prepareAnswer() failed: $error');
+    }
+    if (!ready) {
+      // Also when the session ended meanwhile, and its close found no
+      // connection yet.
+      await _releaseConnection();
+    }
+    prepared.done.complete(ready);
+    return ready;
+  }
+
+  /// Tells the session that the answer made by [prepareAnswer] must not be
+  /// sent, for example because the device changed network: [answer] then
+  /// makes a new one, as it does without [prepareAnswer].
+  void discardPreparedAnswer() {
+    _preparedAnswer?.stale = true;
+  }
+
+  bool _offersOneFullAudioLine() {
+    dynamic media = _request.parseSDP()['media'];
+    if (media is! List) {
+      media = <dynamic>[media];
+    }
+    return media.length == 1 &&
+        media[0] is Map &&
+        media[0]['type'] == 'audio' &&
+        (media[0]['direction'] == null || media[0]['direction'] == 'sendrecv');
+  }
+
+  Future<bool> _makePreparedAnswer(_PreparedAnswer prepared,
+      Map<String, dynamic> rtcAnswerConstraints) async {
+    bool over() => _state == RtcSessionState.terminated;
+    if (over()) {
+      return false;
+    }
+    logger.d('emit "sdp"');
+    final String? processedSDP = _sdpOfferToWebRTC(_request.body);
+    emit(EventSdp(
+        originator: Originator.remote, type: SdpType.offer, sdp: processedSDP));
+    await _connection!.setRemoteDescription(
+        RTCSessionDescription(processedSDP, SdpType.offer.name));
+    if (over()) {
+      return false;
+    }
+
+    // The offer made one audio transceiver, which only receives so far. It
+    // is set to send too: the answer then says so, and answer() gives its
+    // sender the microphone's track.
+    List<RTCRtpTransceiver> transceivers = await _connection!.getTransceivers();
+    if (over() || transceivers.length != 1) {
+      return false;
+    }
+    await transceivers.first.setDirection(TransceiverDirection.SendRecv);
+    if (over()) {
+      return false;
+    }
+
+    RTCSessionDescription desc =
+        await _createLocalDescription(SdpType.answer, rtcAnswerConstraints);
+    if (over() || desc.sdp == null) {
+      return false;
+    }
+    prepared.sdp = desc.sdp;
+    prepared.sender = transceivers.first.sender;
+    return true;
+  }
+
+  /// Closes the peer connection without a word to the session: its events
+  /// are no longer this session's.
+  Future<void> _releaseConnection() async {
+    RTCPeerConnection? connection = _connection;
+    if (connection == null) {
+      return;
+    }
+    _connection = null;
+    // As for a session with no connection yet: the next one gathers anew.
+    _iceGatheringState = null;
+    _rtcReady = true;
+    connection.onIceConnectionState = null;
+    connection.onIceGatheringState = null;
+    connection.onIceCandidate = null;
+    connection.onTrack = null;
+    try {
+      await connection.close();
+      await connection.dispose();
+    } catch (error) {
+      logger.w('error closing a prepared RTCPeerConnection: $error');
+    }
+  }
+
+  /// Sends the answer made by [prepareAnswer] in the 200 OK, now, and opens
+  /// the microphone beside it.
+  void _answerPrepared(_PreparedAnswer prepared, dynamic request,
+      List<dynamic> extraHeaders, Map<String, dynamic> mediaConstraints) {
+    logger.d('answer() | sending the prepared answer');
+    _answeredFromPrepared = true;
+    _localMediaStreamLocallyGenerated = true;
+    _connecting(request);
+    final String? sdp = prepared.sdp;
+    try {
+      _handleSessionTimersInIncomingRequest(request, extraHeaders);
+      request.reply(200, null, extraHeaders, sdp, () {
+        _state = RtcSessionState.waitingForAck;
+        _setInvite2xxTimer(request, sdp);
+        _setACKTimer();
+        _accepted(Originator.local);
+      }, () {
+        _failed(Originator.system, null, null, null, 500,
+            DartSIP_C.CausesType.CONNECTION_ERROR, 'Transport Error');
+      });
+    } catch (error, s) {
+      if (_state == RtcSessionState.terminated) {
+        return;
+      }
+      logger.e('Failed to answer(): ${error.toString()}',
+          error: error, stackTrace: s);
+    }
+    if (_state == RtcSessionState.terminated) {
+      return;
+    }
+    _attachMicrophone(prepared.sender!, mediaConstraints);
+  }
+
+  /// Opens the microphone and gives its track to the sender of the answer
+  /// already sent. Without a microphone the call is ended with a BYE: it can
+  /// no longer be refused with 480, as it is when the answer is not
+  /// prepared.
+  Future<void> _attachMicrophone(
+      RTCRtpSender sender, Map<String, dynamic> mediaConstraints) async {
+    try {
+      MediaStream stream = await sessionUserMedia(mediaConstraints);
+      if (_state == RtcSessionState.terminated) {
+        // Its close is done, or did not see this stream.
+        for (MediaStreamTrack track in stream.getTracks()) {
+          await track.stop();
+        }
+        await stream.dispose();
+        return;
+      }
+      _localMediaStream = stream;
+      MediaStreamTrack track = stream.getAudioTracks().first;
+      // Muted, or put on hold, before the microphone was there.
+      if (_audioMuted || _localHold) {
+        track.enabled = false;
+      }
+      await sender.replaceTrack(track);
+    } catch (error) {
+      if (_state == RtcSessionState.terminated) {
+        return;
+      }
+      logger.e('emit "getusermediafailed" [error:${error.toString()}]');
+      emit(EventGetUserMediaFailed(exception: error));
+      terminate(<String, dynamic>{
+        'cause': DartSIP_C.CausesType.USER_DENIED_MEDIA_ACCESS,
+        'status_code': 480,
+        'reason_phrase': 'User Denied Media Access',
+      });
+      return;
+    }
+    if (_state == RtcSessionState.terminated) {
+      return;
+    }
+    _senders.add(sender);
+    emit(EventStream(
+        session: this,
+        originator: Originator.local,
+        stream: _localMediaStream));
+  }
+
   /**
    * Answer the call.
+   *
+   * After prepareAnswer() the answer it made is sent at once and the
+   * microphone is opened beside it; if that answer cannot be sent, a new one
+   * is made here, as without prepareAnswer().
    */
   void answer(Map<String, dynamic> options) async {
     logger.d('answer()');
@@ -603,6 +842,35 @@ class RTCSession extends EventManager implements Owner {
     // Don't ask for video if the incoming offer has no video section.
     if (mediaStream == null && !peerHasVideoLine) {
       mediaConstraints['video'] = false;
+    }
+
+    _PreparedAnswer? prepared = _preparedAnswer;
+    if (prepared != null) {
+      // One that is still being made is waited for: its steps are the ones
+      // that would be done here.
+      bool ready = await prepared.done.future;
+      if (_state == RtcSessionState.terminated) {
+        return;
+      }
+      _preparedAnswer = null;
+      RTCIceConnectionState? ice = _connection?.iceConnectionState;
+      if (ready &&
+          !prepared.stale &&
+          mediaStream == null &&
+          sdpSemantics == 'unified-plan' &&
+          mediaConstraints['audio'] == true &&
+          mediaConstraints['video'] == false &&
+          ice != RTCIceConnectionState.RTCIceConnectionStateFailed &&
+          ice != RTCIceConnectionState.RTCIceConnectionStateDisconnected &&
+          ice != RTCIceConnectionState.RTCIceConnectionStateClosed) {
+        _answerPrepared(prepared, request, extraHeaders, mediaConstraints);
+        return;
+      }
+      logger.i('answer() | the prepared answer is not sent, making a new one');
+      await _releaseConnection();
+      if (_state == RtcSessionState.terminated) {
+        return;
+      }
     }
 
     // Create a RTCPeerConnection instance.
@@ -1811,6 +2079,13 @@ class RTCSession extends EventManager implements Owner {
         return;
       }
 
+      if (_state == RtcSessionState.waitingForAnswer) {
+        // The connection of prepareAnswer(), while the call rings: there is
+        // no call to repair or to end yet. answer() reads the state.
+        logger.d('ICE State change before the answer: $state');
+        return;
+      }
+
       if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
         logger.e('ICE Connection State Failed.');
         _iceDisconnectTimer?.cancel();
@@ -1975,7 +2250,10 @@ class RTCSession extends EventManager implements Owner {
     }
 
     Future<void> ready() async {
-      if (!finished && _state != RtcSessionState.terminated) {
+      // No connection: a prepared one was released meanwhile.
+      if (!finished &&
+          _state != RtcSessionState.terminated &&
+          _connection != null) {
         finished = true;
         _connection!.onIceCandidate = null;
         _connection!.onIceGatheringState = null;
@@ -3705,4 +3983,20 @@ class RTCSession extends EventManager implements Owner {
       return;
     }
   }
+}
+
+/// The answer to an incoming call made ahead of the answer, while the call
+/// rings. See [RTCSession.prepareAnswer].
+class _PreparedAnswer {
+  /// Completes when the preparation is over: true when [sdp] can be sent.
+  final Completer<bool> done = Completer<bool>();
+
+  /// The answer, as an 'sdp' listener left it.
+  String? sdp;
+
+  /// The audio sender of the answer, which has no track yet.
+  RTCRtpSender? sender;
+
+  /// Not to be sent: the application said so.
+  bool stale = false;
 }

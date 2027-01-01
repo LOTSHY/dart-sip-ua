@@ -31,3 +31,24 @@ Goal: a confirmed call survives a network that disappears and comes back, or a c
 | A restart offer waits for its new candidates, for at most 3 seconds, and is not sent with no candidate or while disconnected. | The gathering state kept from the first negotiation was `complete`, so the offer was taken before any new candidate existed. |
 
 Tests: `test/ice_restart_test.dart`.
+
+## 3. Answer prepared while the call rings
+
+Goal: the 200 OK of an incoming call goes out at the moment the user answers. Without it, `answer()` makes the peer connection, opens the microphone, sets the offer, makes the answer and waits for network addresses first.
+
+| Change | Why |
+| --- | --- |
+| `RTCSession.prepareAnswer(options)` (also on `Call`) makes the answer while the call rings: peer connection, offer set, one audio line that sends and receives with no track, answer made, addresses gathered. It sends no SIP message, opens no microphone and does not answer the call. It returns true when the answer is ready. | The slow steps are done before the user answers. |
+| `answer()` after a `prepareAnswer()` that is ready sends the kept answer in the 200 OK at once, then opens the microphone and gives its track to the audio sender with `replaceTrack`. `answeredFromPrepared` says whether it did. `answer()` while a preparation is under way waits for it. | Nothing of the microphone is needed to send the answer. |
+| `prepareAnswer()` called again while the call still rings releases the answer before, with its peer connection, and makes a new one. A further call while one is under way returns false. | A call server that does not reply to connectivity checks before the 200 OK lets the prepared peer connection fail after some seconds of ringing. An application whose calls ring longer prepares again before that. |
+| `answer()` makes a new answer, as upstream does, when nothing was prepared, when the preparation failed, when the peer connection's ICE state is failed, disconnected or closed, after `discardPreparedAnswer()` (also on `Call`), or when its options ask for something else. The prepared peer connection is closed first, with its listeners removed. | The addresses in a prepared answer belong to the network it was made on, and the application knows when that changed. |
+| While the session waits for the answer, ICE state changes of the prepared peer connection are only logged. | The peer connection starts its connectivity checks when the answer is made. A check that fails while the call rings must not end or repair a call that is not answered yet. |
+| A session that ends while an answer is prepared, or is being prepared, closes the peer connection, also when the connection is made only after the end. | No peer connection is left behind by a call that was cancelled, declined or answered elsewhere. |
+| The microphone cannot be opened after the prepared answer went out: `getUserMediaFailed` is emitted and the session ends with a BYE, cause `User Denied Media Access`. | The 200 OK is already sent, so the call cannot be refused with 480 as upstream does. |
+| `mute()` before the microphone is attached: the track is switched off before it is given to the sender. | A user who mutes at once is never heard. |
+
+Only an audio-only answer to an offer of one audio line that sends and receives is prepared (unified plan, no `mediaStream` option). For anything else `prepareAnswer()` returns false and does nothing.
+
+What leaves the device before the answer: the peer connection's connectivity checks (STUN) towards the addresses in the offer, and a DTLS handshake if those checks succeed. No audio: the sender has no track, and the microphone is not opened. The remote `stream` event is emitted when the offer is set, while the call rings: an application that must stay silent until the answer holds the playout back itself.
+
+Tests: `test/prepared_answer_test.dart`.
