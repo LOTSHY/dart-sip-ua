@@ -491,9 +491,10 @@ class RTCSession extends EventManager implements Owner {
   /// It makes the peer connection, sets the offer, makes an audio answer
   /// that sends and receives, with no track to send from, and gathers the
   /// network addresses. No SIP message is sent, the microphone is not opened
-  /// and the call is not answered: all of that happens in [answer]. The peer
-  /// connection does start its connectivity checks towards the addresses in
-  /// the offer.
+  /// and the call is not answered: all of that happens in [answer]. The
+  /// candidates in the offer are held back too, and given to the peer
+  /// connection by [answer]: without them it starts no connectivity checks
+  /// while the call rings.
   ///
   /// [options] are those of [answer]. Only an audio-only answer to an offer
   /// of one audio line that sends and receives is prepared (unified plan, no
@@ -582,8 +583,12 @@ class RTCSession extends EventManager implements Owner {
     final String? processedSDP = _sdpOfferToWebRTC(_request.body);
     emit(EventSdp(
         originator: Originator.remote, type: SdpType.offer, sdp: processedSDP));
-    await _connection!.setRemoteDescription(
-        RTCSessionDescription(processedSDP, SdpType.offer.name));
+    // Without its candidates. With them the connectivity checks start now,
+    // and a server that replies only after the 200 OK makes the first round
+    // trip look as long as the ring: the DTLS resend timer is set from it,
+    // and the audio then starts seconds late.
+    await _connection!.setRemoteDescription(RTCSessionDescription(
+        prepared.holdCandidates(processedSDP!), SdpType.offer.name));
     if (over()) {
       return false;
     }
@@ -663,7 +668,35 @@ class RTCSession extends EventManager implements Owner {
     if (_state == RtcSessionState.terminated) {
       return;
     }
+    _addHeldCandidates(prepared);
     _attachMicrophone(prepared.sender!, mediaConstraints);
+  }
+
+  /// Gives the peer connection the candidates held back from the offer: its
+  /// connectivity checks start here, with the 200 OK already sent.
+  ///
+  /// All are handed over at once, none waits for the one before: the session
+  /// can end meanwhile, and a closed peer connection must not be asked. No
+  /// end of candidates is signalled: the native libraries take no empty
+  /// candidate.
+  void _addHeldCandidates(_PreparedAnswer prepared) {
+    final RTCPeerConnection connection = _connection!;
+    logger.i('answer() | adding ${prepared.candidates.length} '
+        'remote candidates held back while ringing');
+    for (RTCIceCandidate candidate in prepared.candidates) {
+      _addHeldCandidate(connection, candidate);
+    }
+  }
+
+  /// One that is refused is only logged: another may do, and if none does,
+  /// ICE fails and the session handles that as always.
+  Future<void> _addHeldCandidate(
+      RTCPeerConnection connection, RTCIceCandidate candidate) async {
+    try {
+      await connection.addCandidate(candidate);
+    } catch (error) {
+      logger.e('answer() | adding a remote candidate failed: $error');
+    }
   }
 
   /// Opens the microphone and gives its track to the sender of the answer
@@ -3999,4 +4032,44 @@ class _PreparedAnswer {
 
   /// Not to be sent: the application said so.
   bool stale = false;
+
+  /// The candidates of the offer, which the peer connection does not have
+  /// yet.
+  final List<RTCIceCandidate> candidates = <RTCIceCandidate>[];
+
+  /// Keeps the candidates of the offer [sdp] in [candidates], and returns
+  /// the offer without them. Every other line stays as it is.
+  String holdCandidates(String sdp) {
+    final List<String> kept = <String>[];
+    // Of the media section being read.
+    int index = -1;
+    List<String> lines = <String>[];
+    String mid = '';
+
+    void endOfSection() {
+      for (String line in lines) {
+        // Without 'a='. An empty mid leaves the choice to the index: the
+        // native libraries accept no null there.
+        candidates.add(RTCIceCandidate(line.substring(2), mid, index));
+      }
+      lines = <String>[];
+      mid = '';
+    }
+
+    for (String line in sdp.split('\r\n')) {
+      if (line.startsWith('m=')) {
+        endOfSection();
+        index++;
+      } else if (line.startsWith('a=mid:')) {
+        mid = line.substring('a=mid:'.length);
+      }
+      if (line.startsWith('a=candidate:')) {
+        lines.add(line);
+      } else if (line != 'a=end-of-candidates') {
+        kept.add(line);
+      }
+    }
+    endOfSection();
+    return kept.join('\r\n');
+  }
 }

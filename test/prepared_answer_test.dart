@@ -10,7 +10,31 @@ import 'package:sip_ua/src/event_manager/event_manager.dart';
 import 'package:sip_ua/src/event_manager/internal_events.dart';
 import 'call_fakes.dart';
 
+/// The offer as the call server sends it: several candidates, and lines of
+/// other kinds around them.
+final String serverOffer = '${offer}a=candidate:2 1 udp 1694498815 '
+    '198.51.100.4 54400 typ srflx raddr 203.0.113.1 rport 54400\r\n'
+    'a=end-of-candidates\r\n'
+    'a=rtcp-mux\r\n'
+    'a=ssrc:1234 cname:server\r\n';
+
+const List<String> serverCandidates = <String>[
+  'candidate:1 1 udp 2113937151 203.0.113.1 54400 typ host',
+  'candidate:2 1 udp 1694498815 198.51.100.4 54400 typ srflx '
+      'raddr 203.0.113.1 rport 54400',
+];
+
 void main() {
+  /// The offer a session gives to a peer connection when nothing was
+  /// prepared.
+  Future<String> unpreparedOffer() async {
+    RingingCall call = RingingCall();
+    await call.start(invite: serverOffer);
+    await call.answer();
+    expect(call.connections.single.added, isEmpty);
+    return call.connections.single.remoteSdp!;
+  }
+
   test('prepareAnswer: the answer is made, nothing is sent, no microphone',
       () async {
     RingingCall call = RingingCall();
@@ -379,6 +403,112 @@ void main() {
     expect(call.connections, hasLength(2));
     expect(call.connections.every((FakeConnection c) => c.disposed), isTrue);
     expect(asked, isNot(contains('getUserMedia')));
+  });
+
+  test('while the call rings the offer is set without its candidates, and '
+      'every other line as it is', () async {
+    String full = await unpreparedOffer();
+    for (String candidate in serverCandidates) {
+      expect(full, contains('a=$candidate\r\n'));
+    }
+    expect(full, contains('a=end-of-candidates\r\n'));
+
+    RingingCall call = RingingCall();
+    await call.start(invite: serverOffer);
+    expect(await call.session.prepareAnswer(call.options), isTrue);
+    await turn();
+
+    FakeConnection connection = call.connections.single;
+    expect(
+        connection.remoteSdp!.split('\r\n'),
+        full.split('\r\n').where((String line) =>
+            !line.startsWith('a=candidate:') &&
+            line != 'a=end-of-candidates'));
+    expect(connection.remoteSdp, contains('a=ice-ufrag:F7gI\r\n'));
+    expect(connection.remoteSdp, endsWith('\r\n'));
+    // Nothing to check against before the answer.
+    expect(connection.added, isEmpty);
+  });
+
+  test('answer after prepareAnswer: each held candidate is added once, right '
+      'after the 200 OK', () async {
+    RingingCall call = RingingCall();
+    await call.start(invite: serverOffer);
+    await call.session.prepareAnswer(call.options);
+
+    await call.answer();
+
+    FakeConnection connection = call.connections.single;
+    expect(connection.added.map((RTCIceCandidate c) => c.candidate),
+        serverCandidates);
+    expect(connection.added.map((RTCIceCandidate c) => c.sdpMid),
+        everyElement('0'));
+    expect(connection.added.map((RTCIceCandidate c) => c.sdpMLineIndex),
+        everyElement(0));
+    expect(connection.addedAfter, <int>[200, 200]);
+    // Our own candidates are still in the answer.
+    expect(call.socket.response(200), contains('a=candidate:1 1 udp'));
+    expect(asked.sublist(asked.indexOf('addCandidate#1')), <String>[
+      'addCandidate#1',
+      'addCandidate#1',
+      'getUserMedia',
+      'replaceTrack#1',
+    ]);
+  });
+
+  test('a held candidate that is refused does not end the call, and the '
+      'others are still added', () async {
+    RingingCall call = RingingCall();
+    await call.start(invite: serverOffer);
+    await call.session.prepareAnswer(call.options);
+    FakeConnection.failCandidates = true;
+
+    await call.answer();
+
+    expect(call.connections.single.added, hasLength(2));
+    expect(asked.last, 'replaceTrack#1');
+    expect(call.count<EventCallFailed>(), 0);
+    expect(call.count<EventCallEnded>(), 0);
+  });
+
+  test('a discarded answer takes its held candidates with it, and the new '
+      'answer sets the full offer', () async {
+    String full = await unpreparedOffer();
+    RingingCall call = RingingCall();
+    await call.start(invite: serverOffer);
+    await call.session.prepareAnswer(call.options);
+
+    call.session.discardPreparedAnswer();
+    await call.answer();
+
+    expect(call.connections, hasLength(2));
+    expect(call.connections.last.remoteSdp, full);
+    expect(asked, isNot(contains(startsWith('addCandidate'))));
+  });
+
+  test('the answer is made again: only its own held candidates are added',
+      () async {
+    RingingCall call = RingingCall();
+    await call.start(invite: serverOffer);
+    await call.session.prepareAnswer(call.options);
+    await call.session.prepareAnswer(call.options);
+
+    await call.answer();
+
+    expect(call.connections.first.added, isEmpty);
+    expect(call.connections.last.added, hasLength(2));
+  });
+
+  test('a call that is cancelled adds no held candidate', () async {
+    RingingCall call = RingingCall();
+    await call.start(invite: serverOffer);
+    await call.session.prepareAnswer(call.options);
+
+    call.socket.ondata!(call.request('CANCEL'));
+    await turn();
+
+    expect(call.connections.single.closed, isTrue);
+    expect(call.connections.single.added, isEmpty);
   });
 
   test('only an audio call is prepared', () async {

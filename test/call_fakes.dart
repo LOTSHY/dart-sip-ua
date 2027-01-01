@@ -169,6 +169,20 @@ class FakeConnection extends RTCPeerConnection {
   bool closed = false;
   bool disposed = false;
 
+  /// The offer it was given.
+  String? remoteSdp;
+
+  /// The candidates it was given one by one, and for each the status of the
+  /// last response to the INVITE at that moment.
+  final List<RTCIceCandidate> added = <RTCIceCandidate>[];
+  final List<int> addedAfter = <int>[];
+
+  /// The status of the last response sent to the INVITE.
+  late final int Function() lastStatus;
+
+  /// Adding a candidate fails.
+  static bool failCandidates = false;
+
   /// When set, createAnswer waits for it.
   static Completer<void>? holdAnswer;
 
@@ -197,8 +211,19 @@ class FakeConnection extends RTCPeerConnection {
   @override
   Future<void> setRemoteDescription(RTCSessionDescription description) async {
     asked.add('setRemoteDescription#$number');
+    remoteSdp = description.sdp;
     if (failOffer) {
       throw StateError('the offer cannot be set');
+    }
+  }
+
+  @override
+  Future<void> addCandidate(RTCIceCandidate candidate) async {
+    asked.add('addCandidate#$number');
+    added.add(candidate);
+    addedAfter.add(lastStatus());
+    if (failCandidates) {
+      throw StateError('the candidate cannot be added');
     }
   }
 
@@ -289,7 +314,7 @@ class RingingCall {
         },
       };
 
-  Future<void> start() async {
+  Future<void> start({String invite = offer}) async {
     // The package's own logger cannot read a Windows path in a stack trace
     // and throws when it is first used; these tests do not need it.
     sip_logger.logger = Logger(level: Level.off);
@@ -297,9 +322,11 @@ class RingingCall {
     FakeConnection.holdAnswer = null;
     FakeConnection.failOffer = false;
     FakeConnection.noCandidates = false;
+    FakeConnection.failCandidates = false;
     sessionPeerConnection = (Map<String, dynamic> configuration,
         [Map<String, dynamic>? constraints]) async {
-      FakeConnection connection = FakeConnection(connections.length + 1);
+      FakeConnection connection = FakeConnection(connections.length + 1)
+        ..lastStatus = () => socket.statuses.last;
       connections.add(connection);
       asked.add('createPeerConnection#${connection.number}');
       await holdConnection?.future;
@@ -323,7 +350,7 @@ class RingingCall {
     });
     ua.start();
     await turn();
-    socket.ondata!(request('INVITE', body: offer));
+    socket.ondata!(request('INVITE', body: invite));
     session = await rings.future.timeout(const Duration(seconds: 5));
     session.on(EventCallEnded(), events.add);
     session.on(EventCallFailed(), events.add);
